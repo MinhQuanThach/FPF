@@ -10,6 +10,7 @@ import random
 from ultralytics import YOLO
 from model.fogpassfilter import FogPassFilter_conv1, FogPassFilter_res1, FogPassFilterLoss
 from dataset.paired_cityscapes import PairedCityscapes
+from plot import plot_cw_sf_layer
 from utils.train_config import get_arguments
 from utils.optimisers import get_optimisers, get_lr_schedulers
 
@@ -28,10 +29,77 @@ def make_list(x):
     else:
         return [x]
 
+def extract_fog_factors(model, fog_filters, dataloader, device, feature_layers=[2,4], max_samples=None):
+    """
+    model: foil model (with forward hooks attached) in eval mode
+    fog_filters: dict mapping layer->FogPassFilter module, e.g. {2: FogPassFilter1, 4: FogPassFilter2}
+    dataloader: yields batches. Each batch must carry an image tensor and a domain label per image (e.g. 'CW'/'SF'/'RF').
+                Adjust unpacking to your dataloader format.
+    feature_layers: indices you hooked
+    Returns:
+      dict with keys:
+        'factors_per_layer': {layer_idx: ndarray (N, D)}
+        'domains': list length N of domain ids/strings
+    """
+    model.eval()
+    for f in fog_filters.values():
+        f.eval()
+    # container
+    factors_per_layer = {layer: [] for layer in feature_layers}
+    domains_all = []
+
+    global features  # your hook appended outputs to this dict
+    count = 0
+
+    with torch.no_grad():
+        for batch in dataloader:
+            # ---- adjust this unpacking depending on your loader ----
+            # Example: for your PairedCityscapes loader earlier it yields:
+            # cw_img, sf_img, cw_label, sf_label, _, cw_domains, sf_domains
+            # But here for simplicity assume dataloader yields (imgs, domains) where imgs is Tensor (B,3,H,W)
+            # and domains is list of strings like ['CW','SF','RF', ...]
+            imgs, domains = batch  # <--- adapt to your dataloader
+            imgs = imgs.to(device)
+
+            # clear hooks' buffers
+            for k in feature_layers:
+                features[k].clear()
+
+            _ = model(imgs)    # forward; hooks will fill features dict
+
+            # for each hooked layer, features[k] is a list of outputs for the batch
+            # adjust indexing if your hook stored differently
+            for layer in feature_layers:
+                # features[layer][0] might be the actual batch tensor
+                feat_batch = features[layer][0]  # Tensor shape (B, C, H, W)
+                B = feat_batch.size(0)
+                for b in range(B):
+                    g = gram_matrix(feat_batch[b].cpu())  # (C,C) numpy later
+                    # get upper-triangular incl diag or not? paper uses upper triangular; include diagonal is OK
+                    triu_idx = torch.triu_indices(g.shape[0], g.shape[1])
+                    vec = g[triu_idx[0], triu_idx[1]].cpu().numpy()  # (C*(C+1)/2,)
+                    # pass through fog filter (MLP expects torch tensor)
+                    # convert back to tensor for filter
+                    vec_t = torch.from_numpy(vec).unsqueeze(0).to(device).float()
+                    with torch.no_grad():
+                        emb = fog_filters[layer](vec_t)  # shape (1, D)
+                    factors_per_layer[layer].append(emb.squeeze(0).cpu().numpy())
+
+            domains_all.extend(list(domains))  # extend domain labels
+            count += len(domains)
+            if max_samples and count >= max_samples:
+                break
+
+    # convert lists -> arrays
+    for layer in feature_layers:
+        factors_per_layer[layer] = np.vstack(factors_per_layer[layer])  # (N, D)
+    return {'factors_per_layer': factors_per_layer, 'domains': domains_all}
+
 def main():
     args = get_arguments()
 
     model = YOLO('yolov8n.pt').model
+    model.load_state_dict(torch.load('cityscapes_finetuned.pth'), strict=True)
     model.train()
     model.to(args.gpu)
 
@@ -53,6 +121,11 @@ def main():
     FogPassFilter1.to(args.gpu)
     FogPassFilter2.to(args.gpu)
     fogpassfilter_loss = FogPassFilterLoss(margin=0.1)
+
+    all_factors = {
+        'layer0': {'CW': [], 'SF': []},  # corresponds to your 'layer0' mapping in code
+        'layer1': {'CW': [], 'SF': []}
+    }
 
     # Data loaders
     cwsf_dataset = PairedCityscapes(args.data_dir, set=args.set, max_iters=args.num_steps * args.batch_size, img_size=args.img_size)
@@ -109,7 +182,7 @@ def main():
             sf_label = [{k: v.to(args.gpu) for k, v in label.items()} for label in sf_label]
 
             sf_img, cw_img = (Variable(sf_img).to(args.gpu),
-                                      Variable(cw_img).to(args.gpu))
+                            Variable(cw_img).to(args.gpu))
 
             # Map domains to IDs
             domain_map = {'CW': 0, 'SF': 1}
@@ -157,6 +230,15 @@ def main():
                     fog_factor_sf[batch_idx] = fogpassfilter(vector_sf_gram)
                     fog_factor_cw[batch_idx] = fogpassfilter(vector_cw_gram)
 
+                    # For plotting
+                    # safe squeeze -> ensure shape (D,)
+                    emb_sf = fog_factor_sf[batch_idx].detach().cpu().squeeze()
+                    emb_cw = fog_factor_cw[batch_idx].detach().cpu().squeeze()
+                    # choose layer key string consistent with your cw_features keys: 'layer0' or 'layer1'
+                    layer_key = 'layer0' if idx == 0 else 'layer1'
+                    all_factors[layer_key]['SF'].append(emb_sf.numpy())
+                    all_factors[layer_key]['CW'].append(emb_cw.numpy())
+
                 fog_factor_embeddings = torch.cat([torch.unsqueeze(f, 0) for tri in zip(fog_factor_sf, fog_factor_cw) for f in tri], 0)
                 fog_factor_embeddings_norm = torch.norm(fog_factor_embeddings, p=2, dim=1).detach()
                 fog_factor_embeddings = fog_factor_embeddings.div(fog_factor_embeddings_norm.unsqueeze(1))
@@ -176,6 +258,8 @@ def main():
     for handle in handles:
         handle.remove()
 
+    plot_cw_sf_layer(all_factors, layer_key='layer0', out_file='layer0.png')
+    plot_cw_sf_layer(all_factors, layer_key='layer1', out_file='layer1.png')
 
 if __name__ == '__main__':
     main()
