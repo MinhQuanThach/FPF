@@ -33,7 +33,7 @@ def make_list(x):
 def main():
     args = get_arguments()
 
-    model = YOLO('yolov8n.pt').model
+    model = YOLO('yolov8s.pt').model
     model.load_state_dict(torch.load('cityscapes_finetuned.pth'), strict=True)
     model.train()
     model.to(args.gpu)
